@@ -11,8 +11,11 @@ Disconnecting the pad through BlueZ turns it off, so this service does that when
 Only the Python standard library, plus busctl (systemd) and BlueZ.
 """
 import argparse
+import fcntl
 import glob
+import json
 import os
+import queue
 import re
 import select
 import struct
@@ -21,16 +24,19 @@ import sys
 import threading
 import time
 
-from cdp import Cdp, Closed
+from cdp import Cdp, Closed, NotRunning
 
 EVENT = struct.Struct("llHHi")              # struct input_event
-EV_KEY = 1
+EV_SYN, EV_KEY = 0, 1
+SYN_DROPPED = 3                             # the kernel discarded events we were too slow to read
+EVIOCGKEY = 0x80604518                      # the keys held now, as a 96-byte bitmap
 GUIDE = {316, 172}                          # BTN_MODE; KEY_HOMEPAGE with old Xbox firmware
 # Second button of Steam's shortcut, by vendor: Y (BTN_Y) and Triangle (BTN_NORTH).
 SECOND = {"045e": 308, "054c": 307}
 BUS_BLUETOOTH = "0005"
 SCAN_EVERY = 2.0                            # s, to notice new pads
 HOOK_EVERY = 5.0                            # s, to hook again after Steam restarts
+RETRY_MAX = 60.0                            # s, when another program answers on Steam's port
 RECENT = 10.0                               # s; the pad that chose the menu entry was just used
 
 SYS_INPUT = "/sys/class/input"
@@ -59,21 +65,23 @@ def has_key(device, code):
 
 
 def find_pads():
-    """(event node, vendor, Bluetooth address, name) of each supported gamepad."""
+    """(event node, vendor, product, Bluetooth address, name) of each supported gamepad."""
     for device in sorted(glob.glob(f"{SYS_INPUT}/event*/device")):
         vendor, mac = read(f"{device}/id/vendor"), read(f"{device}/uniq").upper()
         if (read(f"{device}/id/bustype") == BUS_BLUETOOTH and vendor in SECOND
                 and re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", mac)
                 and has_key(device, SECOND[vendor]) and any(has_key(device, k) for k in GUIDE)):
             node = os.path.basename(os.path.dirname(device))
-            yield f"/dev/input/{node}", vendor, mac, read(f"{device}/name")
+            yield f"/dev/input/{node}", vendor, read(f"{device}/id/product"), mac, read(f"{device}/name")
 
 
 class Pad:
-    def __init__(self, vendor, mac, name):
-        self.second, self.mac, self.name = SECOND[vendor], mac, name
+    def __init__(self, vendor, product, mac, name):
+        self.vendor, self.product, self.mac, self.name = vendor, product, mac, name
+        self.second = SECOND[vendor]
         self.guide = False
         self.used = float("-inf")           # time of the last button press
+        self.job = None                     # the thread turning it off
 
     def feed(self, kind, code, value, now):
         """One input event. True when it completes the shortcut."""
@@ -86,14 +94,37 @@ class Pad:
         return self.guide and code == self.second and value == 1
 
 
-def used_last(pads, now):
-    """The pad that chose the menu entry, or None: it may be one we do not handle."""
+def guide_held(fd):
+    """Whether Guide is down now, asked to the kernel."""
+    keys = fcntl.ioctl(fd, EVIOCGKEY, bytes(96))
+    return any(keys[k // 8] >> k % 8 & 1 for k in GUIDE)
+
+
+def chosen(pads, controller, now):
+    """The pad the menu entry was chosen for, or None when it is not certain.
+
+    controller is what Steam says about it: vendor, product, bluetooth and macs.
+    None if Steam's interface no longer tells.
+    """
+    pads = list(pads)
+    if controller:
+        if not controller["bluetooth"]:
+            return None
+        macs = {re.sub("[^0-9A-F]", "", str(m).upper()) for m in controller["macs"]}
+        exact = [p for p in pads if p.mac.replace(":", "") in macs]
+        if exact:
+            return exact[0]
+        pads = [p for p in pads if (int(p.vendor, 16), int(p.product, 16)) ==
+                (controller["vendor"], controller["product"])]
+        if len(pads) == 1:
+            return pads[0]
+    # Several alike, or no details: the entry was chosen with a button just now.
     pad = max(pads, key=lambda p: p.used, default=None)
     return pad if pad and now - pad.used <= RECENT else None
 
 
-def power_off(mac):
-    """Disconnect through BlueZ. An empty string, or what went wrong."""
+def bluez(mac, verb, member):
+    """Run busctl on the pad's BlueZ object. (True, output) or (False, error)."""
     error = "no Bluetooth adapter"
     for adapter in sorted(glob.glob(f"{SYS_BLUETOOTH}/hci*")):
         adapter = os.path.basename(adapter)
@@ -101,56 +132,99 @@ def power_off(mac):
             continue
         path = f"/org/bluez/{adapter}/dev_{mac.replace(':', '_')}"
         try:
-            r = subprocess.run(["busctl", "--system", "call", "org.bluez", path, "org.bluez.Device1", "Disconnect"],
+            r = subprocess.run(["busctl", "--system", verb, "org.bluez", path, "org.bluez.Device1", member],
                                capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as e:
             error = str(e)
             continue
         if r.returncode == 0:
-            return ""
+            return True, r.stdout.strip()
         error = r.stderr.strip()
-    return error
+    return False, error
+
+
+def power_off(mac):
+    """Disconnect through BlueZ. An empty string, or what went wrong."""
+    ok, text = bluez(mac, "call", "Disconnect")
+    return "" if ok else text or "BlueZ refused"
 
 
 # ---------------- the menu entry ----------------
 
-# Runs in Steam's interface: report the call, then let Steam do its part.
+BINDING = "steamBtPadOff"
+
+# Runs in Steam's interface: report which controller, then let Steam do its part.
+# The mark on the hook holds its version, so that an update replaces an older one,
+# and Steam's own function (v0.1.0 kept it in btPadOff).
 HOOK = """(() => {
-  const input = window.SteamClient && SteamClient.Input;
-  if (!input || !input.TurnOffController) return "missing";
-  if (input.TurnOffController.btPadOff) return "present";
-  const original = input.TurnOffController;
+  const VERSION = 2, input = window.SteamClient && SteamClient.Input;
+  if (!input || typeof input.TurnOffController !== "function") return "missing";
+  if (typeof steamBtPadOff !== "function") return "unbound";
+  const now = input.TurnOffController, mark = now.steamBtPadOff;
+  if (mark && mark.version === VERSION) return "present";
+  const original = mark ? mark.original : typeof now.btPadOff === "function" ? now.btPadOff : now;
   const hook = function (index) {
-    try { btPadOff(String(index)); } catch (e) {}
+    let info = null;
+    try {
+      const c = ControllerStore.GetController(index);
+      if (c && typeof c.bBluetooth === "boolean")
+        info = {vendor: c.unVendorID, product: c.unProductID, bluetooth: c.bBluetooth,
+                macs: Array.from(c.vecMacAddrs || [])};
+    } catch (e) {}
+    try { steamBtPadOff(JSON.stringify(info)); } catch (e) {}
     return original.apply(this, arguments);
   };
-  hook.btPadOff = original;
+  hook.steamBtPadOff = {version: VERSION, original};
   input.TurnOffController = hook;
   return "added";
 })()"""
 
 
-def watch_menu(wake):
-    """Write a byte to wake each time the menu entry is chosen."""
+def serve_menu(steam, chose):
+    """Keep the hook in place and call chose(controller) for each choice, until Steam goes away."""
+    steam.call("Runtime.addBinding", name=BINDING)
+    told, missing = False, 0
+    while True:
+        state = steam.eval(HOOK)            # again and again: the interface can be reloaded
+        if state == "added" or state == "present" and not told:
+            log("menu entry hooked")
+            told, missing = True, 0
+        elif state == "missing":            # normal for a moment while Steam starts
+            missing += 1
+            if missing == 6:
+                log("menu entry: Steam's function is not there, only the shortcut works")
+        elif state != "present":
+            raise RuntimeError(f"cannot hook the menu entry: {state}")
+        end = time.monotonic() + HOOK_EVERY
+        while (left := end - time.monotonic()) > 0:
+            event = steam.events.pop(0) if steam.events else steam.recv(left)
+            if (event and event.get("method") == "Runtime.bindingCalled"
+                    and event["params"]["name"] == BINDING):
+                chose(json.loads(event["params"]["payload"]))
+
+
+def watch_menu(chose):
+    """Call chose(controller) each time the menu entry is chosen. Never ends."""
+    wait, last = HOOK_EVERY, ""
     while True:
         try:
             steam = Cdp()
+            wait = HOOK_EVERY
             try:
-                steam.call("Runtime.enable")
-                steam.call("Runtime.addBinding", name="btPadOff")
-                while True:
-                    if steam.eval(HOOK) == "added":     # again if the interface was reloaded
-                        log("menu entry hooked")
-                    end = time.monotonic() + HOOK_EVERY
-                    while (left := end - time.monotonic()) > 0:
-                        event = steam.events.pop(0) if steam.events else steam.recv(left)
-                        if (event and event.get("method") == "Runtime.bindingCalled"
-                                and event["params"]["name"] == "btPadOff"):
-                            os.write(wake, b"x")
+                serve_menu(steam, chose)
             finally:
                 steam.close()
-        except (OSError, Closed, ValueError):
-            time.sleep(HOOK_EVERY)
+        except NotRunning:
+            wait = HOOK_EVERY
+        except (OSError, Closed):           # Steam is starting or closing, or it is another program
+            time.sleep(wait)
+            wait = min(wait * 2, RETRY_MAX)
+            continue
+        except Exception as e:              # whatever it is, the menu entry must come back
+            if repr(e) != last:
+                last = repr(e)
+                log(f"menu entry: {last}; trying again")
+        time.sleep(wait)
 
 
 # ---------------- main loop ----------------
@@ -161,12 +235,16 @@ class Service:
         self.pads = {}                      # fd -> Pad
         self.nodes = {}                     # fd -> event node
         self.refused = set()                # nodes we could not open, reported once
+        self.next_scan = 0.0
+        self.choices = queue.SimpleQueue()  # from the menu thread, which writes to wake
+        self.menu, self.wake = os.pipe()
         self.poller = select.poll()
+        self.poller.register(self.menu, select.POLLIN)
 
     def scan(self):
         found = list(find_pads())
         self.refused &= {node for node, *_ in found}
-        for node, vendor, mac, name in found:
+        for node, *details in found:
             if node in self.nodes.values():
                 continue
             try:
@@ -176,9 +254,9 @@ class Service:
                     self.refused.add(node)
                     log(f"cannot open {node}: {e.strerror}; trying again")
                 continue
-            self.pads[fd], self.nodes[fd] = Pad(vendor, mac, name), node
+            self.pads[fd], self.nodes[fd] = Pad(*details), node
             self.poller.register(fd, select.POLLIN)
-            log(f"watching {name} ({node})")
+            log(f"watching {self.pads[fd].name} ({node})")
 
     def forget(self, fd):
         log(f"gone: {self.pads.pop(fd).name}")
@@ -187,45 +265,57 @@ class Service:
         os.close(fd)
 
     def turn_off(self, pad, why):
-        result = "dry run" if self.dry_run else power_off(pad.mac) or "done"
-        log(f"{why}: turning off {pad.name}: {result}")
+        """In a thread: BlueZ takes about 2 seconds, and the other pads must still be read."""
+        def job():
+            result = "dry run" if self.dry_run else power_off(pad.mac) or "done"
+            log(f"{why}: turning off {pad.name}: {result}")
+        if not (pad.job and pad.job.is_alive()):
+            pad.job = threading.Thread(target=job)
+            pad.job.start()
 
     def read_pad(self, fd):
+        pad = self.pads[fd]
         try:
             data = os.read(fd, EVENT.size * 64)
+            for _, _, kind, code, value in EVENT.iter_unpack(data):
+                if kind == EV_SYN and code == SYN_DROPPED:
+                    pad.guide = guide_held(fd)      # its release may be among the lost events
+                    break                           # the rest is older than this answer
+                if self.verbose and kind == EV_KEY:
+                    log(f"button {code}: {value}")
+                if pad.feed(kind, code, value, time.monotonic()):
+                    self.turn_off(pad, "shortcut")
         except BlockingIOError:
             return
         except OSError:
             data = b""
         if not data:
             self.forget(fd)
-            return
-        pad = self.pads[fd]
-        for _, _, kind, code, value in EVENT.iter_unpack(data):
-            if self.verbose and kind == EV_KEY:
-                log(f"button {code}: {value}")
-            if pad.feed(kind, code, value, time.monotonic()):
-                self.turn_off(pad, "shortcut")
+
+    def menu_chosen(self, controller):
+        """Called by the menu thread."""
+        self.choices.put(controller)
+        os.write(self.wake, b"x")
+
+    def step(self):
+        if time.monotonic() >= self.next_scan:
+            self.scan()
+            self.next_scan = time.monotonic() + SCAN_EVERY
+        ready = {fd for fd, _ in self.poller.poll(SCAN_EVERY * 1000)}
+        for fd in ready - {self.menu}:      # first, so that the press that chose the entry counts
+            self.read_pad(fd)
+        if self.menu in ready:
+            os.read(self.menu, 1)
+            pad = chosen(self.pads.values(), self.choices.get(), time.monotonic())
+            if pad:
+                self.turn_off(pad, "menu")
+            else:
+                log("menu: not a Bluetooth pad handled here, or not clear which one")
 
     def run(self):
-        menu, wake = os.pipe()
-        self.poller.register(menu, select.POLLIN)
-        threading.Thread(target=watch_menu, args=(wake,), daemon=True).start()
-        next_scan = 0.0
+        threading.Thread(target=watch_menu, args=(self.menu_chosen,), daemon=True).start()
         while True:
-            if time.monotonic() >= next_scan:
-                self.scan()
-                next_scan = time.monotonic() + SCAN_EVERY
-            ready = {fd for fd, _ in self.poller.poll(SCAN_EVERY * 1000)}
-            for fd in ready - {menu}:       # first, so that the press that chose the entry counts
-                self.read_pad(fd)
-            if menu in ready:
-                os.read(menu, 64)
-                pad = used_last(self.pads.values(), time.monotonic())
-                if pad:
-                    self.turn_off(pad, "menu")
-                else:
-                    log("menu: the controller is not a Bluetooth pad handled here")
+            self.step()
 
 
 def main():

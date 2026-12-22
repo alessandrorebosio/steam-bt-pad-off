@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -13,19 +14,27 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../src"))
-import cdp
-import pad_off
+import cdp  # noqa: E402
+import pad_off  # noqa: E402
 
 MAC = "AA:BB:CC:DD:EE:FF"
 XBOX_KEYS = "7fff000000000000 0 8000000000 0 0"      # from a real Series X pad over Bluetooth
 GUIDE, Y, A = 316, 308, 304
 
 
-def make_device(root, node, bus="0005", vendor="045e", uniq=MAC.lower(), keys=XBOX_KEYS):
+def make_pad(vendor="045e", product="0b13", mac=MAC, name="pad"):
+    return pad_off.Pad(vendor, product, mac, name)
+
+
+def events(*items):
+    return b"".join(pad_off.EVENT.pack(0, 0, *item) for item in items)
+
+
+def make_device(root, node, bus="0005", vendor="045e", uniq="aa:bb:cc:dd:ee:ff", keys=XBOX_KEYS):
     d = os.path.join(root, node, "device")
     os.makedirs(f"{d}/id")
     os.makedirs(f"{d}/capabilities")
-    for path, text in (("id/bustype", bus), ("id/vendor", vendor), ("uniq", uniq),
+    for path, text in (("id/bustype", bus), ("id/vendor", vendor), ("id/product", "0b13"), ("uniq", uniq),
                        ("name", f"Pad {node}"), ("capabilities/key", keys)):
         with open(f"{d}/{path}", "w") as f:
             f.write(text + "\n")
@@ -40,13 +49,13 @@ class FindPads(unittest.TestCase):
             make_device(root, "event4", vendor="046d")          # another maker
             make_device(root, "event5", keys="0")               # touchpad or motion sensors
             make_device(root, "event6", uniq="")                # no address
-            found = [(node, vendor, mac) for node, vendor, mac, _ in pad_off.find_pads()]
+            found = [(node, vendor, mac) for node, vendor, _, mac, _ in pad_off.find_pads()]
         self.assertEqual(found, [("/dev/input/event1", "045e", MAC), ("/dev/input/event2", "054c", MAC)])
 
 
 class Shortcut(unittest.TestCase):
     def press(self, vendor, *events):
-        pad = pad_off.Pad(vendor, MAC, "pad")
+        pad = make_pad(vendor)
         return [pad.feed(1, code, value, 0) for code, value in events]
 
     def test_needs_guide_held(self):
@@ -63,20 +72,42 @@ class Shortcut(unittest.TestCase):
         self.assertEqual(self.press("054c", (GUIDE, 1), (Y, 1), (307, 1)), [False, False, True])
 
     def test_ignores_other_event_types(self):
-        pad = pad_off.Pad("045e", MAC, "pad")
+        pad = make_pad()
         pad.feed(1, GUIDE, 1, 0)
         self.assertFalse(pad.feed(3, Y, 1, 0))
 
 
+def controller(product=0x0b13, bluetooth=True, macs=()):
+    return {"vendor": 0x045e, "product": product, "bluetooth": bluetooth, "macs": list(macs)}
+
+
 class MenuChoice(unittest.TestCase):
-    def test_pad_used_last(self):
-        a, b = pad_off.Pad("045e", MAC, "a"), pad_off.Pad("054c", MAC, "b")
-        self.assertIsNone(pad_off.used_last([a, b], 100))       # neither was used
-        a.feed(1, A, 1, 95)
-        b.feed(1, A, 1, 99)
-        self.assertIs(pad_off.used_last([a, b], 100), b)
-        self.assertIsNone(pad_off.used_last([a, b], 200))       # too long ago: another controller chose it
-        self.assertIsNone(pad_off.used_last([], 100))
+    def setUp(self):
+        self.a, self.b = make_pad(name="a"), make_pad(mac="11:22:33:44:55:66", name="b")
+        self.a.feed(1, A, 1, 99)                                # a is the one used last
+
+    def choose(self, info, now=100, pads=None):
+        return pad_off.chosen(pads or [self.a, self.b], info, now)
+
+    def test_address_decides(self):
+        self.assertIs(self.choose(controller(macs=["11-22-33-44-55-66"])), self.b)
+
+    def test_model_decides(self):
+        other = make_pad("054c", "0ce6")
+        self.assertIs(self.choose(controller(), now=500, pads=[self.a, other]), self.a)
+
+    def test_same_model_falls_back_to_the_one_used_last(self):
+        self.assertIs(self.choose(controller()), self.a)
+        self.assertIsNone(self.choose(controller(), now=500))
+
+    def test_never_a_pad_that_was_not_chosen(self):
+        self.assertIsNone(self.choose(controller(product=0x1234)))
+        self.assertIsNone(self.choose(controller(bluetooth=False)))
+
+    def test_without_details_only_a_pad_just_used(self):
+        self.assertIs(self.choose(None), self.a)
+        self.assertIsNone(self.choose(None, now=500))
+        self.assertIsNone(pad_off.chosen([], None, 100))
 
 
 class PowerOff(unittest.TestCase):
@@ -106,19 +137,108 @@ class PowerOff(unittest.TestCase):
 
 
 class Loop(unittest.TestCase):
-    def test_shortcut_from_the_device_and_unplugging(self):
-        service = pad_off.Service()
-        r, w = os.pipe()
-        os.set_blocking(r, False)
-        service.pads[r], service.nodes[r] = pad_off.Pad("045e", MAC, "pad"), "/dev/input/event1"
-        service.poller.register(r, 1)
-        os.write(w, b"".join(pad_off.EVENT.pack(0, 0, 1, code, 1) for code in (GUIDE, Y)))
-        with mock.patch.object(pad_off, "power_off", return_value="") as off, mock.patch.object(pad_off, "log"):
-            service.read_pad(r)
-            off.assert_called_once_with(MAC)
-            os.close(w)
-            service.read_pad(r)
-        self.assertEqual(service.pads, {})
+    def setUp(self):
+        patch = mock.patch.multiple(pad_off, log=mock.Mock(), find_pads=mock.Mock(return_value=[]),
+                                    power_off=mock.Mock(return_value=""))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.power_off = pad_off.power_off
+        self.service = pad_off.Service()
+        self.fd, self.device = os.pipe()
+        os.set_blocking(self.fd, False)
+        self.pad = self.service.pads[self.fd] = make_pad()
+        self.service.nodes[self.fd] = "/dev/input/event1"
+        self.service.poller.register(self.fd, 1)
+
+    def step(self):
+        self.service.step()
+        if self.pad.job:
+            self.pad.job.join()
+
+    def test_shortcut_then_unplugged(self):
+        os.write(self.device, events((1, GUIDE, 1), (1, Y, 1)))
+        self.step()
+        self.power_off.assert_called_once_with(MAC)
+        os.close(self.device)
+        self.step()
+        self.assertEqual(self.service.pads, {})
+
+    def test_menu(self):
+        self.service.menu_chosen(controller())
+        self.step()
+        self.power_off.assert_called_once_with(MAC)
+
+    def test_menu_for_another_controller(self):
+        self.service.menu_chosen(controller(product=0x1234))
+        self.step()
+        self.power_off.assert_not_called()
+
+    def test_lost_guide_release(self):
+        """The kernel drops events when we are slow: Guide must not stay held."""
+        os.write(self.device, events((1, GUIDE, 1), (0, pad_off.SYN_DROPPED, 0)))
+        with mock.patch.object(pad_off, "guide_held", return_value=False):
+            self.step()
+        os.write(self.device, events((1, Y, 1)))
+        self.step()
+        self.power_off.assert_not_called()
+
+    def test_guide_held_reads_the_bitmap(self):
+        for key, held in ((GUIDE, True), (172, True), (Y, False)):
+            keys = bytearray(96)
+            keys[key // 8] |= 1 << key % 8
+            with mock.patch.object(pad_off.fcntl, "ioctl", return_value=bytes(keys)):
+                self.assertEqual(pad_off.guide_held(0), held)
+
+    def test_reading_goes_on_while_turning_off(self):
+        gate = threading.Event()
+        self.power_off.side_effect = lambda mac: gate.wait(5) and ""
+        os.write(self.device, events((1, GUIDE, 1), (1, Y, 1)))
+        self.service.step()
+        os.write(self.device, events((1, GUIDE, 0), (1, GUIDE, 1), (1, Y, 1)))
+        self.service.step()                                     # not blocked, and not a second disconnect
+        gate.set()
+        self.pad.job.join()
+        self.power_off.assert_called_once_with(MAC)
+
+
+class Menu(unittest.TestCase):
+    def serve(self, states, received=()):
+        """Run serve_menu with a Steam that gives these answers to the hook, then goes away."""
+        steam, chose = mock.Mock(events=list(received)), mock.Mock()
+        steam.eval.side_effect = [*states, cdp.Closed()]
+        steam.recv.return_value = None
+        with mock.patch.object(pad_off, "HOOK_EVERY", 0.01), mock.patch.object(pad_off, "log") as log, \
+                self.assertRaises((cdp.Closed, RuntimeError)):
+            pad_off.serve_menu(steam, chose)
+        return [c.args[0] for c in log.call_args_list], chose
+
+    def test_reports_the_controller(self):
+        event = {"method": "Runtime.bindingCalled", "params": {"name": pad_off.BINDING, "payload": '{"vendor": 1}'}}
+        other = {"method": "Runtime.bindingCalled", "params": {"name": "other", "payload": "x"}}
+        logs, chose = self.serve(["added"], [other, event])
+        self.assertEqual(logs, ["menu entry hooked"])
+        chose.assert_called_once_with({"vendor": 1})
+
+    def test_says_hooked_when_it_already_was(self):
+        self.assertEqual(self.serve(["present", "present"])[0], ["menu entry hooked"])
+
+    def test_says_when_steam_changed(self):
+        self.assertEqual(self.serve(["missing"] * 5)[0], [])
+        self.assertEqual(len(self.serve(["missing"] * 8)[0]), 1)
+
+    def test_survives_anything(self):
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 9:
+                raise SystemExit
+        errors = [KeyError("x"), KeyError("x"), cdp.NotRunning(), *[cdp.Closed()] * 5, cdp.NotRunning()]
+        with mock.patch.object(pad_off, "Cdp", side_effect=errors), mock.patch.object(pad_off, "log") as log, \
+                mock.patch.object(pad_off.time, "sleep", sleep), self.assertRaises(SystemExit):
+            pad_off.watch_menu(None)
+        log.assert_called_once()                                # the same error is not repeated
+        self.assertEqual(waits, [5, 5, 5, 5, 10, 20, 40, 60, 5])
 
 
 class FakeSteam(http.server.BaseHTTPRequestHandler):
@@ -173,8 +293,27 @@ class DevTools(unittest.TestCase):
             steam.recv(1)
 
     def test_steam_not_running(self):
-        with mock.patch.object(cdp, "PORT", 1), self.assertRaises(cdp.Closed):
+        with mock.patch.object(cdp, "PORT", 1), self.assertRaises(cdp.NotRunning):
             cdp.Cdp()
+
+    def test_another_program_on_the_port(self):
+        for body in (b"", b"null", b"[1]", b"{}", b"[]", b"<html>", b'[{"title": "SharedJSContext"}]',
+                     b'[{"title": "SharedJSContext", "webSocketDebuggerUrl": "ws://x"}]'):
+            page = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+            for reply in (page, b"\r\n\r\n", b"SSH-2.0"):
+                with self.subTest(reply=reply), socket.create_server(("127.0.0.1", 0)) as server:
+                    def answer(server=server, reply=reply):
+                        connection, _ = server.accept()
+                        connection.recv(4096)
+                        connection.sendall(reply)
+                        connection.close()
+                    thread = threading.Thread(target=answer)
+                    thread.start()
+                    with mock.patch.object(cdp, "PORT", server.getsockname()[1]), \
+                            self.assertRaises(cdp.Closed) as caught:
+                        cdp.Cdp()
+                    thread.join()
+                    self.assertNotIsInstance(caught.exception, cdp.NotRunning)
 
 
 if __name__ == "__main__":
