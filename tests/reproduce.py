@@ -8,7 +8,6 @@
 Needs a Bluetooth gamepad, and Steam running with remote debugging (see README.md).
 """
 import os
-import subprocess
 import sys
 import time
 
@@ -20,11 +19,11 @@ WAIT = 8    # s
 
 
 def connected(mac):
-    r = subprocess.run(["bluetoothctl", "info", mac], capture_output=True, text=True, timeout=10)
-    return "\tConnected: yes" in r.stdout
+    ok, text = pad_off.bluez(mac, "get-property", "Connected")
+    return ok and text == "b true"
 
 
-pads = {mac: name for _, _, mac, name in pad_off.find_pads()}
+pads = {mac: name for *_, mac, name in pad_off.find_pads()}
 if not pads:
     sys.exit("No supported Bluetooth gamepad is connected.")
 print("Connected:", ", ".join(pads.values()))
@@ -34,7 +33,7 @@ try:
     # the original function, also when the service has hooked it
     answer = steam.eval("""(() => {
       const f = SteamClient.Input.TurnOffController;
-      const original = typeof f.btPadOff === "function" ? f.btPadOff : f;
+      const original = f.steamBtPadOff ? f.steamBtPadOff.original : f;
       for (let i = 0; i < 4; i++) original.call(SteamClient.Input, i);
       return "asked";
     })()""")
