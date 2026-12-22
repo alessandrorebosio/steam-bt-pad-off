@@ -27,10 +27,10 @@ check "installs three files" 3 "$(files)"
 check "service runs the installed program" 1 "$(grep -cF "\"$lib/pad_off.py\"" "$unit")"
 check "service enabled" 1 "$(grep -c '^--user enable steam-bt-pad-off.service$' "$tmp/calls")"
 check "installed program starts" 1 "$(python3 -B "$lib/pad_off.py" --help | grep -c '^usage:')"
-mkdir -p "$tmp/home/.local/share/Steam"
-touch "$tmp/home/.local/share/Steam/.cef-enable-remote-debugging"
+mkdir -p "$tmp/home/.steam/steam"
+touch "$tmp/home/.steam/steam/.cef-enable-remote-debugging"
 check "says nothing when debugging is on" 0 "$(run ./install.sh | grep -c 'remote debugging is off')"
 run ./uninstall.sh >/dev/null
 check "uninstall removes every file" 0 "$(files)"
-check "uninstall leaves Steam's setting alone" 1 "$(find "$tmp/home/.local/share/Steam" -type f | wc -l)"
+check "uninstall leaves Steam's setting alone" 1 "$(find "$tmp/home/.steam/steam" -type f | wc -l)"
 exit $fail
