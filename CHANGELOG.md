@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.1] - 2026-12-22
 
 ### Fixed
 - The menu entry turns off the controller it was chosen for, not the Bluetooth pad used last.
@@ -23,4 +23,5 @@ First release.
 - Runs as a systemd user service, in Gaming Mode and on the desktop.
 - `make reproduce` shows the bug in Steam.
 
+[0.1.1]: https://github.com/alessandrorebosio/steam-bt-pad-off/releases/tag/v0.1.1
 [0.1.0]: https://github.com/alessandrorebosio/steam-bt-pad-off/releases/tag/v0.1.0
