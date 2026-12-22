@@ -51,14 +51,15 @@ Disconnecting the pad through BlueZ (`org.bluez.Device1.Disconnect`) turns it of
                    the pad turns off
 ```
 
-- **No Steam file is changed.** The hook lives in the memory of the running interface; the service adds it again when Steam restarts, within about 5 seconds.
+- **No Steam file is changed.** The hook lives in the memory of the running interface; the service adds it again when Steam restarts, normally within a few seconds.
 - Steam's own function is still called, so controllers that Steam can turn off keep working.
-- With several pads, the menu entry turns off the one used last. If no supported Bluetooth pad was used in the last 10 seconds, nothing is disconnected: the entry was chosen with another controller.
+- Steam says which controller the entry was chosen for, and only that one is turned off. If two pads of the same model cannot be told apart, it is the one used in the last 10 seconds; when in doubt, nothing is disconnected.
 - Guide+Y is the shortcut Steam already assigns to "turn off controller" for Xbox pads.
 
 ## Requirements
 
 - A gamepad by Microsoft or Sony connected over **Bluetooth**. USB cables and wireless dongles are not handled.
+- Steam as a native package. The Flatpak version is not supported: only the shortcut may work.
 - BlueZ, systemd (`busctl` and user services) and Python 3.10 or later. No Python packages.
 - Read access to the gamepad's `/dev/input/event*`, which systemd gives to the logged-in user.
 
@@ -98,7 +99,7 @@ To update: `git pull && make install`.
 The menu entry needs Steam's remote debugging. If you use Decky Loader it is already on. The installer tells you if it is off; to turn it on:
 
 ```bash
-touch ~/.local/share/Steam/.cef-enable-remote-debugging
+touch ~/.steam/steam/.cef-enable-remote-debugging
 ```
 
 Then restart Steam.
@@ -113,7 +114,7 @@ To turn it off again, delete that file and restart Steam. Decky Loader stops wor
 journalctl --user -u steam-bt-pad-off -f
 ```
 
-You should see `watching <your gamepad>`, and `menu entry hooked` each time Steam starts. Turning the pad off prints `menu: turning off ...: done` or `shortcut: turning off ...: done`.
+You should see `watching <your gamepad>`, and `menu entry hooked` each time Steam or the service starts. Turning the pad off prints `menu: turning off ...: done` or `shortcut: turning off ...: done`.
 
 ## Uninstall
 
@@ -128,9 +129,10 @@ Steam's remote debugging is left as it is.
 | Log | Meaning |
 |---|---|
 | no `watching ...` line | No supported pad found: it is not by Microsoft or Sony, or not connected over Bluetooth. |
-| no `menu entry hooked` line | Steam is not running, remote debugging is off, or an update changed Steam's interface. |
+| no `menu entry hooked` line | Steam is not running, or remote debugging is off. |
+| `menu entry: Steam's function is not there` | A Steam update changed its interface: only the shortcut works. Please open an issue. |
 | `cannot open /dev/input/...` | Your user cannot read the gamepad. The service keeps trying. |
-| `menu: the controller is not a Bluetooth pad handled here` | The entry was chosen with another controller, or more than 10 seconds after the last button press. |
+| `menu: not a Bluetooth pad handled here, or not clear which one` | The entry was chosen for another controller, or two pads of the same model could not be told apart. |
 
 To see what the pad sends, stop the service and run it by hand. `--verbose` prints every button press, `--dry-run` turns nothing off:
 
