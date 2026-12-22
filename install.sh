@@ -29,8 +29,7 @@ systemctl --user restart "$SERVICE"
 echo "Installed and started:"
 printf '  %s\n' "${FILES[@]/#/$LIBDIR/}" "$UNIT"
 
-flag=.cef-enable-remote-debugging
-if [[ ! -e $HOME/.local/share/Steam/$flag && ! -e $HOME/.steam/steam/$flag ]]; then
+if [[ ! -e $HOME/.steam/steam/.cef-enable-remote-debugging ]]; then
     echo
     echo "Steam's remote debugging is off: only the shortcut (Guide+Y, PS+Triangle) will work."
     echo "For the menu entry too, see \"The menu entry\" in README.md. Read its warning first."
