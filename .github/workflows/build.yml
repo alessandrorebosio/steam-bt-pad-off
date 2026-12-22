@@ -15,4 +15,5 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: make test
       - run: make test-install
+      - run: pipx run ruff==0.17.8 check
       - run: shellcheck -x install.sh uninstall.sh tests/install.sh
