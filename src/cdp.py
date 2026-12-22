@@ -1,42 +1,59 @@
 """Minimal Chrome DevTools client for Steam's interface. Standard library only."""
 import base64
-import http.client
 import json
 import os
 import socket
 import struct
-import urllib.request
 
 HOST, PORT = "127.0.0.1", 8080
 
 
 class Closed(Exception):
-    """Steam is not running, is restarting, or does not answer as expected."""
+    """The connection ended, or the other side does not answer as Steam does."""
+
+
+class NotRunning(Closed):
+    """Nothing listens on the port."""
 
 
 class Cdp:
     """A connection to the page that runs Steam's interface code."""
     def __init__(self, title="SharedJSContext"):
+        self.id, self.events = 0, []
+        self._connect()
         try:
-            with urllib.request.urlopen(f"http://{HOST}:{PORT}/json", timeout=3) as r:
-                url = next(p["webSocketDebuggerUrl"] for p in json.load(r) if p["title"] == title)
-        except (OSError, ValueError, KeyError, TypeError, StopIteration, http.client.HTTPException) as e:
-            raise Closed("Steam's interface is not reachable") from e
-        self.sock = socket.create_connection((HOST, PORT), timeout=5)
-        path = "/" + url.split("/", 3)[3]
-        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                           f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n"
-                           "Sec-WebSocket-Version: 13\r\n\r\n").encode())
-        self.buf, self.id, self.events = b"", 0, []
-        try:
-            while b"\r\n\r\n" not in self.buf:
-                self._fill()
-            head, self.buf = self.buf.split(b"\r\n\r\n", 1)
-            if b" 101 " not in head.split(b"\r\n")[0]:
+            status, headers = self._get("/json")
+            pages = json.loads(self._take(int(headers["content-length"])))
+            url = next(p["webSocketDebuggerUrl"] for p in pages if p["title"] == title)
+            path = "/" + url.split("/", 3)[3]
+            self.close()
+            self._connect()
+            status, _ = self._get(path, "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13",
+                                  f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}")
+            if status != "101":
                 raise Closed("Steam refused the connection")
+        except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration) as e:
+            self.close()
+            raise Closed("Steam's interface is not ready") from e
         except BaseException:
             self.close()
             raise
+
+    def _connect(self):
+        self.buf = b""
+        try:
+            self.sock = socket.create_connection((HOST, PORT), timeout=3)
+        except OSError as e:
+            raise NotRunning("Steam's debugging port is closed") from e
+
+    def _get(self, path, *headers):
+        """Send a GET request. The status code and the headers of the reply."""
+        self.sock.sendall("\r\n".join([f"GET {path} HTTP/1.1", f"Host: {HOST}:{PORT}", *headers, "", ""]).encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        first, *lines = head.decode("latin-1").split("\r\n")
+        return first.split()[1], {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines)}
 
     def close(self):
         self.sock.close()
