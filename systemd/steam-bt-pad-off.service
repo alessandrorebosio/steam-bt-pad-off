@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn off Bluetooth gamepads from Steam's menu and shortcut
+Documentation=https://github.com/alessandrorebosio/steam-bt-pad-off
+
+[Service]
+ExecStart=/usr/bin/env python3 -B "@LIBDIR@/pad_off.py"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+# Not graphical-session.target: it must survive the switch between the desktop
+# and Gaming Mode.
+[Install]
+WantedBy=default.target
